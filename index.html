@@ -63,6 +63,7 @@ video{transform:scaleX(-1)}
 .status{padding:12px 16px calc(12px + env(safe-area-inset-bottom));text-align:center;font:400 clamp(26px,7vw,48px) "Archivo Black",Impact,sans-serif;background:var(--good);color:#04130a;transition:background .1s}
 .status.warn{background:var(--warn)}.status.down{background:var(--bad);color:#fff}.status.lost{background:#555;color:#fff}
 .flash{position:absolute;inset:0;background:var(--bad);opacity:0;pointer-events:none;transition:opacity .4s}
+.eyeTag{position:absolute;left:0;right:0;bottom:0;padding:3px 4px;text-align:center;font:800 12px Archivo,sans-serif;background:rgba(0,0,0,.65);color:#fff}
 .debug{position:absolute;left:8px;bottom:8px;font:12px/1.3 monospace;background:rgba(0,0,0,.6);padding:6px 8px;border-radius:6px;white-space:pre;color:#cfc}
 /* over */
 #over{text-align:center;justify-content:center}
@@ -104,7 +105,12 @@ video{transform:scaleX(-1)}
     <h2 style="font-size:22px">Settings</h2>
     <label for="sens">Head-down sensitivity: <span id="sensVal"></span></label>
     <input id="sens" type="range" min="1" max="10" step="1">
-    <div class="hint">Higher catches smaller head drops. Start at 5.</div>
+    <div class="hint">Higher catches smaller head and eye drops.</div>
+    <label for="hold">How fast a drop counts: <span id="holdVal"></span></label>
+    <input id="hold" type="range" min="0" max="2" step="1">
+    <div class="hint">Instant catches even a quick peek at the ball.</div>
+    <label class="row" style="gap:10px"><input id="optEyes" type="checkbox" style="width:24px;height:24px"> Also watch my eyes</label>
+    <div class="hint">Zooms in on your face to see where your eyes point. Works best 5 to 8 feet away in good light. Turn off if the game feels laggy.</div>
     <label for="bpm">Starting speed: <span id="bpmVal"></span> bounces a minute</label>
     <input id="bpm" type="range" min="60" max="140" step="5">
     <label class="row" style="gap:10px"><input id="optVoice" type="checkbox" style="width:24px;height:24px"> Coach calls moves out loud</label>
@@ -136,7 +142,7 @@ video{transform:scaleX(-1)}
     <div class="moveName" id="moveName"></div>
     <div class="nextMove" id="nextMove"></div>
     <div class="toast" id="toast"></div>
-    <div class="pip" id="pip"><canvas id="pipCanvas"></canvas></div>
+    <div class="pip" id="pip"><canvas id="pipCanvas"></canvas><div class="eyeTag" id="eyeTag" hidden></div></div>
     <div class="flash" id="flash"></div>
     <div class="debug" id="debug" hidden></div>
   </div>
@@ -158,25 +164,27 @@ video{transform:scaleX(-1)}
 </section>
 
 <script type="module">
-import { FilesetResolver, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/vision_bundle.mjs";
+import { FilesetResolver, PoseLandmarker, FaceLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/vision_bundle.mjs";
 {
 const $ = id => document.getElementById(id);
 const store = {
   get(k, d){ try{ const v = localStorage.getItem('huh_'+k); return v===null ? d : JSON.parse(v); }catch(e){ return d; } },
   set(k, v){ try{ localStorage.setItem('huh_'+k, JSON.stringify(v)); }catch(e){} }
 };
-const settings = { sens: store.get('sens',5), bpm: store.get('bpm',90), voice: store.get('voice',true), dbg: store.get('dbg',false) };
+const settings = { eyes: store.get('eyes',true), hold: store.get('hold',1), sens: store.get('sens',5), bpm: store.get('bpm',90), voice: store.get('voice',true), dbg: store.get('dbg',false) };
 let best = store.get('best',0);
 
 // ---------- settings UI ----------
+const HOLD_NAMES = ['Normal (1/3 second)', 'Fast (1/5 second)', 'Instant (1/10 second)'], HOLD_SECS = [0.35, 0.2, 0.1];
 function syncSettingsUI(){
   $('sens').value = settings.sens; $('sensVal').textContent = settings.sens;
   $('bpm').value = settings.bpm; $('bpmVal').textContent = settings.bpm;
+  $('hold').value = settings.hold; $('holdVal').textContent = HOLD_NAMES[settings.hold]; $('optEyes').checked = settings.eyes;
   $('optVoice').checked = settings.voice; $('optDbg').checked = settings.dbg;
   $('bestScore').textContent = best; $('bestInGame').textContent = best;
 }
-['sens','bpm'].forEach(k => $(k).addEventListener('input', e => { settings[k] = +e.target.value; store.set(k, settings[k]); syncSettingsUI(); }));
-[['voice','optVoice'],['dbg','optDbg']].forEach(([k,id]) => $(id).addEventListener('change', e => { settings[k] = e.target.checked; store.set(k, settings[k]); }));
+['sens','bpm','hold'].forEach(k => $(k).addEventListener('input', e => { settings[k] = +e.target.value; store.set(k, settings[k]); syncSettingsUI(); }));
+[['voice','optVoice'],['dbg','optDbg'],['eyes','optEyes']].forEach(([k,id]) => $(id).addEventListener('change', e => { settings[k] = e.target.checked; store.set(k, settings[k]); }));
 syncSettingsUI();
 
 function show(id){ document.querySelectorAll('.screen').forEach(s => s.classList.toggle('on', s.id === id)); }
@@ -197,12 +205,12 @@ function say(text){
 
 // ---------- camera + pose ----------
 const video = $('video');
-let landmarker = null, stream = null, wakeLock = null;
+let landmarker = null, faceLm = null, stream = null, wakeLock = null;
 let lastVideoTime = -1, pose = null, poseTime = 0;
 let swapLR = store.get('swapLR', false);
 
 async function startCamera(){
-  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
   video.srcObject = stream;
   await video.play();
 }
@@ -213,6 +221,31 @@ async function loadModel(){
     runningMode: "VIDEO", numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5 });
   try { landmarker = await PoseLandmarker.createFromOptions(fileset, opts("GPU")); }
   catch(e){ landmarker = await PoseLandmarker.createFromOptions(fileset, opts("CPU")); }
+  // Face tracker for the eyes. It can't find a small, far-away face in the full picture,
+  // so we hand it a zoomed-in square around the head (found by the body tracker).
+  const fopts = d => ({ baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: d },
+    runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, minFaceDetectionConfidence: 0.4, minFacePresenceConfidence: 0.4, minTrackingConfidence: 0.4 });
+  try { faceLm = await FaceLandmarker.createFromOptions(fileset, fopts("GPU")); }
+  catch(e){ try { faceLm = await FaceLandmarker.createFromOptions(fileset, fopts("CPU")); } catch(e2){ console.warn('eye tracker unavailable', e2); faceLm = null; } }
+}
+const crop = document.createElement('canvas'); crop.width = crop.height = 256;
+let eye = null, eyeFrame = 0; // eye = { down, blink, t } from the latest face read
+function detectEyes(lm){
+  if(!settings.eyes || !faceLm || !lm) { eye = null; return; }
+  if((eyeFrame++ & 1) === 1) return;          // every other frame, to keep the phone fast
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const nose = lm[L.nose], le = lm[L.lEar], re = lm[L.rEar], ls = lm[L.lSh], rs = lm[L.rSh];
+  const earW = Math.hypot((le.x-re.x)*vw, (le.y-re.y)*vh), shW = Math.hypot((ls.x-rs.x)*vw, (ls.y-rs.y)*vh);
+  const half = Math.max(earW * 1.3, shW * 0.45, 24);
+  const cx = nose.x * vw, cy = nose.y * vh - half * 0.1;
+  const g = crop.getContext('2d', { willReadFrequently: false });
+  g.fillStyle = '#000'; g.fillRect(0, 0, 256, 256);
+  g.drawImage(video, cx - half, cy - half, half*2, half*2, 0, 0, 256, 256);
+  let r; try { r = faceLm.detectForVideo(crop, performance.now()); } catch(e){ eye = null; return; }
+  const cats = r.faceBlendshapes && r.faceBlendshapes[0] && r.faceBlendshapes[0].categories;
+  if(!cats){ eye = { found: false, t: performance.now() }; return; }
+  const get = n => (cats.find(c => c.categoryName === n) || { score: 0 }).score;
+  eye = { found: true, down: (get('eyeLookDownLeft') + get('eyeLookDownRight')) / 2, blink: (get('eyeBlinkLeft') + get('eyeBlinkRight')) / 2, t: performance.now() };
 }
 function stopCamera(){
   if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
@@ -231,6 +264,7 @@ function detect(){
   const res = landmarker.detectForVideo(video, now);
   pose = res.landmarks && res.landmarks[0] ? res.landmarks[0] : null;
   poseTime = now;
+  detectEyes(pose);
   return pose;
 }
 
@@ -269,7 +303,7 @@ function drawSkeleton(ctx, lm, w, h, color){
 function fitCanvas(c){ const r = c.getBoundingClientRect(), d = Math.min(devicePixelRatio||1, 2); if(c.width !== Math.round(r.width*d)){ c.width = Math.round(r.width*d); c.height = Math.round(r.height*d); } return [c.width, c.height]; }
 
 // ---------- setup flow: framing -> right hand check -> calibrate -> countdown ----------
-let setupRAF = 0, setupStage = '', stageStart = 0, calib = [], baseline = null, setupRunning = false;
+let setupRAF = 0, setupStage = '', stageStart = 0, calib = [], calibEye = [], baseline = null, eyeBase = null, setupRunning = false;
 function setMsg(t, h){ $('setupTitle').textContent = t; $('setupHint').textContent = h || ''; }
 
 function videoToSetup(){ document.querySelector('#setup .camwrap').prepend(video); }
@@ -319,24 +353,26 @@ function setupLoop(){
     }
   } else if(setupStage === 'lower'){
     setMsg('Nice. Get in your dribble stance', 'Ball in hand, knees bent, eyes on the screen.');
-    if(now - stageStart > 2500){ setupStage = 'calib'; stageStart = now; calib = []; say('Look at the screen'); }
+    if(now - stageStart > 2500){ setupStage = 'calib'; stageStart = now; calib = []; calibEye = []; say('Look at the screen'); }
   } else if(setupStage === 'calib'){
     const left = 3 - Math.floor((now - stageStart)/1000);
     $('setupCount').textContent = left > 0 ? left : '';
     setMsg('Look at the screen', 'Stay in your stance. Learning what "head up" looks like for you.');
-    if(lm && seen){ const m = headMetrics(lm); if(m.faceOK) calib.push(m.pitch); }
+    if(lm && seen){ const m = headMetrics(lm); if(m.faceOK) calib.push(m.pitch); if(eye && eye.found && performance.now() - eye.t < 200) calibEye.push(eye.down); }
     if(now - stageStart > 3000){
       if(calib.length < 15){ setupStage = 'frame'; stageStart = now; setMsg('Lost you, let\'s try again'); }
       else{
         const s = calib.slice().sort((a,b)=>a-b);
         baseline = s[Math.floor(s.length/2)];
+        const se = calibEye.slice().sort((a,b)=>a-b);
+        eyeBase = se.length >= 8 ? se[Math.floor(se.length/2)] : null; // null = eyes not seen well enough, head only
         setupStage = 'count'; stageStart = now; say('Ready');
       }
     }
   } else if(setupStage === 'count'){
     const left = 3 - Math.floor((now - stageStart)/1000);
     $('setupCount').textContent = left > 0 ? left : 'GO';
-    setMsg('Get ready', 'Copy the coach. Keep your head up!');
+    setMsg('Get ready', (settings.eyes && faceLm && eyeBase === null) ? 'Couldn\'t see your eyes clearly, so only your head counts. Step closer or add light to use eyes.' : 'Copy the coach. Keep your head up!');
     if(now - stageStart > 3400){ setupRunning = false; startGame(); return; }
   }
   setupRAF = requestAnimationFrame(setupLoop);
@@ -356,7 +392,7 @@ function newGame(){
   return {
     score: 0, strikes: 0, mult: 1, cleanSince: 0, pts: 0,
     t0: 0, beats: [], segs: [], bpm: settings.bpm, maxBpm: settings.bpm,
-    smooth: null, downSince: 0, lostSince: 0, immuneUntil: 0, state: 'up',
+    smooth: null, eyeSmooth: null, eyeDownSince: 0, downSince: 0, lostSince: 0, immuneUntil: 0, state: 'up',
     upTime: 0, totalTime: 0, longest: 0, curStreakStart: 0,
     hits: 0, beatCount: 0,
     wr: { L: { y: null }, R: { y: null } },
@@ -465,14 +501,26 @@ function gameLoop(){
       const delta = G.smooth - baseline;
       status = delta > thr ? 'down' : delta > thr * 0.6 ? 'warn' : 'up';
       G.lostSince = 0; seenFace = true;
+      // eyes: only if calibration saw them and the read is fresh
+      if(eyeBase !== null && eye && eye.found && performance.now() - eye.t < 250){
+        G.eyeSmooth = G.eyeSmooth === null ? eye.down : G.eyeSmooth + 0.5 * (eye.down - G.eyeSmooth);
+        const eThr = 0.45 - settings.sens * 0.03; // sens 1 -> 0.42 ... 10 -> 0.15
+        const eD = G.eyeSmooth - eyeBase;
+        if(eD > eThr){
+          // eyes need to stay down a little longer than a blink (~0.15 s) to count
+          G.eyeDownSince = G.eyeDownSince || now;
+          if(now - G.eyeDownSince > 0.18) status = 'down'; else if(status === 'up') status = 'warn';
+        } else { G.eyeDownSince = 0; if(eD > eThr * 0.6 && status === 'up') status = 'warn'; }
+      }
     } else {
       G.lostSince = G.lostSince || now; status = (now - G.lostSince > 0.6) ? 'down' : 'warn';
     }
     // wrists (convert pose frame time to audio clock)
     const lagS = (performance.now() - poseTime) / 1000, tA = now - lagS;
     const lw = P(lm, swapLR ? L.rWr : L.lWr), rw = P(lm, swapLR ? L.lWr : L.rWr);
-    if(lw.v > 0.4) trackWrist('L', lw.y, m.torso, tA, m.hipY);
-    if(rw.v > 0.4) trackWrist('R', rw.y, m.torso, tA, m.hipY);
+    const scale = Math.max(m.torso, m.shW * 1.2); // body size, so small jitters don't count as bounces
+    if(lw.v > 0.4) trackWrist('L', lw.y, scale, tA, m.hipY);
+    if(rw.v > 0.4) trackWrist('R', rw.y, scale, tA, m.hipY);
   } else {
     G.lostSince = G.lostSince || now; status = (now - G.lostSince > 1.0) ? 'lost' : 'warn';
   }
@@ -482,7 +530,7 @@ function gameLoop(){
     const immune = now < G.immuneUntil;
     if(status === 'down' && !immune){
       G.downSince = G.downSince || now;
-      if(now - G.downSince > 0.35){ G.downSince = 0; strike(now); if(!G.running) return; }
+      if(now - G.downSince > HOLD_SECS[settings.hold]){ G.downSince = 0; strike(now); if(!G.running) return; }
     } else G.downSince = 0;
     if(status === 'lost'){ G.cleanSince = now; G.curStreakStart = now; }
     if((status === 'up' || status === 'warn') && seenFace && !immune){
@@ -513,10 +561,13 @@ function gameLoop(){
   const [pw, ph] = fitCanvas($('pipCanvas')), pctx = $('pipCanvas').getContext('2d');
   pctx.clearRect(0,0,pw,ph);
   drawSkeletonOver(pctx, lm, pw, ph);
+  const tag = $('eyeTag'); tag.hidden = !settings.eyes;
+  if(settings.eyes) tag.textContent = !faceLm ? 'Eyes: not supported' : eyeBase === null ? 'Eyes: not seen, head only' : (eye && eye.found) ? 'Eyes: watching' : 'Eyes: step closer';
   drawCoach(now);
   if(settings.dbg) $('debug').textContent =
     'pitch ' + (G.smooth ?? 0).toFixed(2) + ' base ' + baseline.toFixed(2) + ' Δ ' + ((G.smooth ?? 0) - baseline).toFixed(2) +
     '\nthreshold ' + (0.62 - settings.sens*0.05).toFixed(2) + ' face ' + (m ? m.faceOK : '-') +
+    '\neyes ' + (eyeBase === null ? 'off/not seen' : (G.eyeSmooth ?? 0).toFixed(2) + ' base ' + eyeBase.toFixed(2) + ' Δ ' + ((G.eyeSmooth ?? 0) - eyeBase).toFixed(2) + ' thr ' + (0.45 - settings.sens*0.03).toFixed(2) + (eye && eye.found ? '' : ' (lost)')) +
     '\nhits ' + G.hits + '/' + G.beatCount + ' swapLR ' + swapLR;
   requestAnimationFrame(gameLoop);
 }
@@ -613,7 +664,7 @@ $('startBtn').addEventListener('click', beginSetup);
 $('againBtn').addEventListener('click', () => { if(stream){ videoToSetup(); show('setup'); setupRunning = true; setupStage = 'lower'; stageStart = performance.now(); setupLoop(); } else beginSetup(); });
 $('homeBtn').addEventListener('click', () => { stopCamera(); show('home'); });
 $('cancelSetup').addEventListener('click', () => { setupRunning = false; cancelAnimationFrame(setupRAF); stopCamera(); show('home'); });
-if(location.hash === '#selftest') window.__huh = { start(b){ baseline = b; startGame(); }, bounce: (side, t) => onBounce(side, t), strike: () => strike(nowA()), state: () => G, setupStage: () => setupStage, baseline: () => baseline, metrics: lm => headMetrics(lm) };
+if(location.hash === '#selftest') window.__huh = { start(b, eb){ baseline = b; if(eb !== undefined) eyeBase = eb; startGame(); }, eye: () => eye, faceLm: () => !!faceLm, bounce: (side, t) => onBounce(side, t), strike: () => strike(nowA()), state: () => G, setupStage: () => setupStage, baseline: () => baseline, metrics: lm => headMetrics(lm) };
 document.addEventListener('visibilitychange', () => { if(document.hidden && G && G.running){ endGame(nowA()); } });
 }
 </script>
